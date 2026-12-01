@@ -22,6 +22,10 @@ import com.jftse.server.core.service.impl.AuthenticationServiceImpl;
 import com.jftse.server.core.shared.packets.auth.CMSGLogin;
 import com.jftse.server.core.shared.packets.auth.SMSGLogin;
 import com.jftse.server.core.shared.packets.auth.SMSGPlayerList;
+import com.jftse.server.core.shared.packets.auth.SMSGWebResumeToken;
+import com.jftse.server.core.shared.rabbit.messages.KickAccountMessage;
+import com.jftse.server.core.net.SessionReplaced;
+import com.jftse.emulator.server.core.rabbit.service.RProducerService;
 import lombok.extern.log4j.Log4j2;
 
 import javax.persistence.Query;
@@ -103,6 +107,21 @@ public class LoginPacketHandler implements PacketHandler<FTConnection, CMSGLogin
             }
         }
 
+        // Local change (web port, user 2026-11-29): a browser may log in with its remembered token instead of the password
+        // (hwid "browser-resume:<token>"), or drop that token on logout (hwid "browser-forget:<token>", never logs in).
+        // See WebResumeTokens. Only on the browser transport; the hwid is then plain "browser" as before.
+        String hwid = loginPacket.getHwid();
+        String resumeToken = null, forgetToken = null;
+        if (connection.isBrowserTransport() && hwid != null) {
+            if (hwid.startsWith(WebResumeTokens.RESUME_PREFIX)) {
+                resumeToken = hwid.substring(WebResumeTokens.RESUME_PREFIX.length());
+                hwid = "browser";
+            } else if (hwid.startsWith(WebResumeTokens.FORGET_PREFIX)) {
+                forgetToken = hwid.substring(WebResumeTokens.FORGET_PREFIX.length());
+                hwid = "browser";
+            }
+        }
+
         Account account = authenticationService.findAccountByUsername(loginPacket.getUsername());
         if (account == null) {
             SMSGLogin loginAnswer = SMSGLogin.builder()
@@ -122,7 +141,15 @@ public class LoginPacketHandler implements PacketHandler<FTConnection, CMSGLogin
             }
         }
 
-        int passwordCheck = authenticationService.checkPassword(account.getPassword(), loginPacket.getPassword());
+        if (forgetToken != null) {
+            WebResumeTokens.forget(jdbcUtil, account.getId(), forgetToken);
+            connection.sendTCP(SMSGLogin.builder().result(AuthenticationServiceImpl.ACCOUNT_INVALID_PASSWORD).build());
+            return;
+        }
+
+        int passwordCheck = resumeToken != null
+                ? (WebResumeTokens.valid(jdbcUtil, account.getId(), resumeToken) ? AuthenticationServiceImpl.SUCCESS : AuthenticationServiceImpl.ACCOUNT_INVALID_PASSWORD)
+                : authenticationService.checkPassword(account.getPassword(), loginPacket.getPassword());
         if (passwordCheck != AuthenticationServiceImpl.SUCCESS) {
             SMSGLogin loginAnswer = SMSGLogin.builder()
                     .result((short) passwordCheck)
@@ -133,16 +160,8 @@ public class LoginPacketHandler implements PacketHandler<FTConnection, CMSGLogin
 
         Integer accountStatus = account.getStatus();
 
-        final ConcurrentLinkedDeque<FTClient> clients = AuthenticationManager.getInstance().getClients();
-        final boolean isLoggedIn = clients.stream()
-                .anyMatch(client -> client.getAccountId() != null && client.getAccountId().equals(account.getId()));
-        if (isLoggedIn || accountStatus.equals((int) AuthenticationServiceImpl.ACCOUNT_ALREADY_LOGGED_IN)) {
-            SMSGLogin loginAnswer = SMSGLogin.builder()
-                    .result(AuthenticationServiceImpl.ACCOUNT_ALREADY_LOGGED_IN)
-                    .build();
-            connection.sendTCP(loginAnswer);
-            return;
-        }
+        // Local change (web port, user 2026-11-29): an account that is already online is no longer refused with -2
+        // (ACCOUNT_ALREADY_LOGGED_IN); the old session is closed below (replaceOldSessions) and this login goes on.
 
         if (accountStatus.equals((int) AuthenticationServiceImpl.ACCOUNT_BLOCKED_USER_ID)) {
             if (account.getBannedUntil() != null && account.getBannedUntil().getTime() < new Date().getTime()) {
@@ -161,13 +180,13 @@ public class LoginPacketHandler implements PacketHandler<FTConnection, CMSGLogin
             }
         }
 
-        if (isClientFlagged(loginPacket.getHwid())) {
+        if (isClientFlagged(hwid)) {
             SMSGLogin loginAnswer = SMSGLogin.builder()
                     .result(AuthenticationServiceImpl.ACCOUNT_BLOCKED_USER_ID)
                     .build();
             connection.sendTCP(loginAnswer);
         } else {
-            if (antiCheatEnabled && !linkAccountToClientWhitelist(inetSocketAddress, loginPacket.getHwid(), account)) {
+            if (antiCheatEnabled && !linkAccountToClientWhitelist(inetSocketAddress, hwid, account)) {
                 SMSGLogin loginAnswer = SMSGLogin.builder()
                         .result((short) -80)
                         .build();
@@ -176,6 +195,7 @@ public class LoginPacketHandler implements PacketHandler<FTConnection, CMSGLogin
             }
 
             FTClient client = connection.getClient();
+            replaceOldSessions(account.getId(), client);
             client.prepareAccount(account);
 
             UpdateAccountRequest request = UpdateAccountRequest.newBuilder()
@@ -209,7 +229,7 @@ public class LoginPacketHandler implements PacketHandler<FTConnection, CMSGLogin
             });
             List<Player> playerList = playerService.getPlayerListByAccountId(client.getAccountId());
 
-            connection.setHwid(loginPacket.getHwid());
+            connection.setHwid(hwid);
 
             List<AuthToken> existingAuthTokens = authTokenService.findAuthTokensByAccountName(account.getUsername());
             if (!existingAuthTokens.isEmpty()) {
@@ -276,13 +296,34 @@ public class LoginPacketHandler implements PacketHandler<FTConnection, CMSGLogin
                     ).build();
             connection.sendTCP(playerListPacket);
 
+            // Local change (web port): a browser gets a fresh remembered token on every login (the old one stops working);
+            // any other login revokes the remembered browser.
+            if (connection.isBrowserTransport())
+                connection.sendTCP(SMSGWebResumeToken.builder().token(WebResumeTokens.issue(jdbcUtil, account.getId())).build());
+            else
+                WebResumeTokens.revoke(jdbcUtil, account.getId());
+
             String hostAddress;
             if (inetSocketAddress != null)
                 hostAddress = inetSocketAddress.getAddress().getHostAddress();
             else
                 hostAddress = "null";
-            log.info("{} has logged in from {} with hwid {}", account.getUsername(), hostAddress, loginPacket.getHwid());
+            log.info("{} has logged in from {} with hwid {}", account.getUsername(), hostAddress, hwid);
         }
+    }
+
+    // Local change (web port, user 2026-11-29): the newest login wins. The account's other auth sessions close here; game and
+    // chat servers close theirs on KICK_ACCOUNT (always published: the account status can lag behind a disconnect).
+    private void replaceOldSessions(Long accountId, FTClient current) {
+        AuthenticationManager.getInstance().getClients().forEach(other -> {
+            if (other != current && accountId.equals(other.getAccountId()) && other.getConnection() != null) {
+                log.info("Account ID {} logged in again: closing the older auth session", accountId);
+                SessionReplaced.close(other.getConnection());
+            }
+        });
+        RProducerService producer = RProducerService.getInstance();
+        if (producer != null)
+            producer.send(KickAccountMessage.builder().accountId(accountId).build(), "game.player.kick chat.player.kick", "auth-server");
     }
 
     private boolean isClientValid(InetSocketAddress inetSocketAddress, String hwid) {

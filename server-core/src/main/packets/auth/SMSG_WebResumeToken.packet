@@ -1,0 +1,3 @@
+message SMSG_WebResumeToken (0x7F01) {
+    string token = 1 [encoding = utf8];
+}
